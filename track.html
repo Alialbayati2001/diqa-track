@@ -2,8 +2,12 @@
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="robots" content="noindex,nofollow" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>متابعة الطلب - Diqa Maps</title>
+  <meta name="referrer" content="no-referrer" />
   <style>
     :root{
       --bg:#0f172a;
@@ -184,9 +188,11 @@
     </div>
   </div>
 
+  <!-- DIQA: reads only customerTrackingV1/SHA256(token). A trusted backend must publish this node; never expose admin credentials in HTML. -->
   <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-database.js"></script>
   <script>
+    'use strict';
     const firebaseConfig = {
       apiKey: "AIzaSyDWuD_6q44CXwGiexOyntJJMcF4wmYdaIo",
       authDomain: "diqa-maps.firebaseapp.com",
@@ -197,699 +203,58 @@
       appId: "1:385120206470:web:75bc5f0affa577f5109b07"
     };
 
-    try { firebase.initializeApp(firebaseConfig); } catch(_) {}
+    firebase.initializeApp(firebaseConfig);
     const db = firebase.database();
-
-    const DELIVERY_ALLOWED_METERS = 250;
-    const ETA_FALLBACK_SPEED_KMH = 32;
-    const ETA_MIN_MOVING_SPEED_KMH = 8;
-    const ETA_MAX_REASONABLE_MOTO_SPEED_KMH = 95;
-    const OSRM_ROUTE_API_BASE = 'https://router.project-osrm.org/route/v1/driving';
-    const ETA_SMOOTH_MAX_JUMP_MIN = 3;
-    const ETA_FREEZE_WHEN_STOPPED_MIN = 2;
-    const ETA_RECALC_EVERY_MS = 60000;
-    const ETA_STORAGE_PREFIX = 'diqa_track_eta_';
-
-    const statusBadge = document.getElementById('status-badge');
-    const etaValue = document.getElementById('eta-value');
-    const speedValue = document.getElementById('speed-value');
-    const driverValue = document.getElementById('driver-value');
-    const clientValue = document.getElementById('client-value');
-    const invoiceValue = document.getElementById('invoice-value');
-    const pageSub = document.getElementById('page-sub');
-    const pageError = document.getElementById('page-error');
-    const timeline = document.getElementById('timeline');
-    const ordersList = document.getElementById('orders-list');
-    const nearbyNotice = document.getElementById('nearby-notice');
-    const lastUpdated = document.getElementById('last-updated');
-
-    let clientsCache = {};
-    let ordersRootCache = {};
-    let driversMetaCache = {};
-    let driversLocationsCache = {};
-    let activeClient = null;
-    let activeOrder = null;
-    let etaMemory = null;
-
-    function getToken(){
-      const url = new URL(window.location.href);
-      return String(url.searchParams.get('t') || '').trim();
+    const el = id => document.getElementById(id);
+    const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const number = v => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+    const money = v => number(v) === null ? '—' : new Intl.NumberFormat('ar-IQ').format(Number(v))+' د.ع';
+    const date = v => number(v) > 0 ? new Date(Number(v)).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad'}) : '—';
+    const labels = {registered:'الطلب مسجل',nearby:'المندوب قريب',delivered:'تم التسليم',returned:'راجع',unknown:'الحالة غير معروفة'};
+    const classes = {registered:'reg',nearby:'near',delivered:'done',returned:'ret',unknown:'reg'};
+    let data=null, connected=false, loaded=false, fatal='', renderKey='', ref=null;
+    function active(o){return ['registered','nearby'].includes(o.status);}
+    function live(o){return connected && number(o.liveUntil)>Date.now();}
+    function nearby(o){return active(o)&&live(o)&&o.isNearby===true;}
+    function label(o){return o.status==='nearby'&&!nearby(o)?'آخر حالة: المندوب قريب':labels[o.status]||labels.unknown;}
+    function eta(o){if(o.status==='delivered')return 'تم التسليم';if(o.status==='returned')return 'تم إرجاع الطلب';if(!active(o))return '—';if(!live(o))return 'بانتظار تحديث الموقع';if(nearby(o))return 'قريب جداً';const n=number(o.etaMinutes);if(n===null||n<1)return 'غير متاح حالياً';const h=Math.floor(n/60),m=n%60;return 'حوالي '+(h?h+' ساعة'+(m?' و ':''):'')+(m?m+' دقيقة':'')+(o.etaSource==='approx'?' (تقديري)':'');}
+    function speed(o){const n=number(o.speedKmh);return active(o)&&live(o)&&n!==null?(n===0?'متوقف / بطيء':n+' كم/س'):'—';}
+    function notice(msg){el('page-error').textContent=msg||'';el('page-error').style.display=msg?'block':'none';}
+    function reset(msg,err){for(const id of ['eta-value','speed-value','driver-value','client-value','invoice-value'])el(id).textContent='—';el('status-badge').className='badge '+(err?'ret':'reg');el('status-badge').textContent=msg;el('page-sub').textContent=msg;el('timeline').innerHTML='';el('orders-list').innerHTML='';el('nearby-notice').className='notice';el('last-updated').textContent='';notice(err||'');}
+    function badge(o){return '<span class="badge '+(classes[o.status]||'reg')+' order-status">'+escapeHtml(label(o))+'</span>';}
+    function steps(o){return [
+      [active(o)||o.status==='delivered'||o.status==='returned','الطلب مسجل',o.driverName&&o.driverName!=='—'?'المندوب: '+o.driverName:'بانتظار تعيين المندوب'],
+      [nearby(o)||o.status==='delivered','المندوب قريب',nearby(o)?'المندوب ضمن نطاق الوصول الآن.':'سيظهر التنبيه عند توفر موقع حديث وقريب.'],
+      [o.status==='delivered','تم التسليم',o.status==='delivered'?'تم التسليم بنجاح':'بانتظار التسليم'],
+      [o.status==='returned','الطلب راجع',o.status==='returned'?'تم إرجاع الطلب':'لا يوجد إرجاع مسجل']
+    ].map(([on,t,m])=>'<div class="step '+(on?'active':'')+'"><div class="dot"></div><div><div class="ttl">'+escapeHtml(t)+'</div><div class="meta">'+escapeHtml(m)+'</div></div></div>').join('');}
+    function render(force=false){
+      if(fatal){reset('تعذر فتح رابط التتبع',fatal);return;}
+      if(!loaded){reset('جاري تحميل حالة الطلب…',connected?'':'بانتظار الاتصال بقاعدة البيانات');return;}
+      if(!data){reset('الرابط غير مفعّل','لم تُنشر بيانات هذا الزبون بعد أو أن الرابط غير صالح. تواصل مع شركة الدقة.');return;}
+      let orders=Object.values(data.orders||{}).filter(o=>o&&typeof o==='object');
+      orders.sort((a,b)=>Number(active(b))-Number(active(a))||Number(nearby(b))-Number(nearby(a))||((live(a)?number(a.etaMinutes):null)??Infinity)-((live(b)?number(b.etaMinutes):null)??Infinity)||Number(b.updatedAt||0)-Number(a.updatedAt||0));
+      const sig=JSON.stringify([data,connected,orders.map(o=>live(o))]);if(!force&&renderKey===sig)return;renderKey=sig;
+      notice(connected?'':'الاتصال منقطع — المعروض آخر حالة محفوظة، وليس تحديثاً حياً.');el('client-value').textContent=data.clientName||'زبون';
+      el('last-updated').textContent=data.publishedAt?'آخر تحديث للبيانات: '+date(data.publishedAt):'';
+      if(!orders.length){el('status-badge').className='badge reg';el('status-badge').textContent='لا يوجد طلب حالي';for(const id of ['eta-value','speed-value','driver-value','invoice-value'])el(id).textContent='—';el('page-sub').textContent='لا توجد طلبات مرتبطة بهذا الرابط حالياً.';el('timeline').innerHTML='';el('orders-list').innerHTML='<div class="muted center">لا توجد طلبات لعرضها حالياً.</div>';el('nearby-notice').className='notice';return;}
+      const main=orders[0],running=orders.filter(active),drivers=[...new Set(orders.map(o=>o.driverName).filter(n=>n&&n!=='—'))],amounts=(running.length?running:orders).map(o=>number(o.invoiceAmount)).filter(n=>n!==null);
+      el('status-badge').className='badge '+(orders.length>1?'reg':classes[main.status]||'reg');el('status-badge').textContent=orders.length>1?(running.length?running.length+' طلبات حالية':orders.length+' طلبات'):label(main);
+      el('eta-value').textContent=eta(main)+(running.length>1&&live(main)&&number(main.etaMinutes)!==null?' (الأقرب تقديرياً)':'');el('speed-value').textContent=speed(main);el('driver-value').textContent=drivers.join('، ')||'—';el('invoice-value').textContent=amounts.length?money(amounts.reduce((a,b)=>a+b,0))+(amounts.length<(running.length||orders.length)?' (المتاح)':'')+(running.length&&running.length!==orders.length?' (الحالية)':''):'—';
+      el('page-sub').textContent=orders.length>1?'لديك '+orders.length+' طلبات مرتبطة بهذا الرابط.':main.status==='delivered'?'تم تسليم الطلب بنجاح.':main.status==='returned'?'تم إرجاع الطلب.':nearby(main)?'المندوب قريب منك الآن.':!main.driverName||main.driverName==='—'?'بانتظار تعيين المندوب.':'يجري متابعة الطلب حالياً.';
+      const near=orders.some(nearby);el('nearby-notice').className=near?'notice warn show':'notice';el('nearby-notice').textContent=orders.length>1?'المندوب قريب من موقع أحد طلباتك الآن.':'المندوب قريب منك الآن.';el('timeline').innerHTML=steps(main);
+      el('orders-list').innerHTML=orders.map((o,i)=>{const fields=[['المندوب',o.driverName||'—'],['الوصول المتوقع / السرعة',eta(o)+(speed(o)!=='—'?' • '+speed(o):'')],['مبلغ الطلب',money(o.invoiceAmount)],['تاريخ الطلب',o.workDate||'—'],['آخر تحديث',date(o.updatedAt)]];return '<div class="order-card"><div class="order-top"><div class="order-title">طلب '+escapeHtml(o.number||i+1)+'</div><div>'+badge(o)+'</div></div><div class="order-grid">'+fields.map(([k,v])=>'<div class="order-mini"><div class="k">'+escapeHtml(k)+'</div><div class="v">'+escapeHtml(v)+'</div></div>').join('')+'</div></div>';}).join('');
     }
-
-    function escapeHtml(str){
-      return String(str || '')
-        .replace(/&/g,'&amp;')
-        .replace(/</g,'&lt;')
-        .replace(/>/g,'&gt;')
-        .replace(/"/g,'&quot;')
-        .replace(/'/g,'&#039;');
+    async function bind(){
+      const token=new URLSearchParams(location.search).get('t')||'';
+      if(!/^trk_[a-f0-9]{48}$/.test(token)){fatal='هذا الرابط قديم أو غير مكتمل. اطلب رابط تتبع جديداً من شركة الدقة.';render();return;}
+      try{const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token));const key=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');ref=db.ref('customerTrackingV1/'+key);
+        db.ref('.info/connected').on('value',s=>{connected=s.val()===true;render(true);});
+        ref.on('value',s=>{data=s.val();loaded=true;fatal='';render(true);},e=>{fatal=e.code==='PERMISSION_DENIED'?'الرابط غير مفعّل أو لا تملك الصفحة صلاحية القراءة.':'حدث خطأ في الاتصال بقاعدة البيانات.';render(true);});
+        setInterval(()=>render(),3000);
+      }catch(e){fatal='تعذر فتح رابط التتبع. استخدم الرابط الآمن HTTPS.';render();}
     }
-
-    function tsToMs(ts) {
-      if (ts == null) return 0;
-      if (typeof ts === 'object' && typeof ts.toMillis === 'function') return ts.toMillis();
-      if (typeof ts === 'string') {
-        const t = Date.parse(ts);
-        return Number.isFinite(t) ? t : 0;
-      }
-      const n = Number(ts);
-      if (!Number.isFinite(n)) return 0;
-      return n < 1e12 ? n * 1000 : n;
-    }
-
-    function haversineMeters(lat1, lon1, lat2, lon2) {
-      const R = 6371000;
-      const toRad = a => a * Math.PI / 180;
-      const dLat = toRad(lat2 - lat1);
-      const dLon = toRad(lon2 - lon1);
-      const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      return R * c;
-    }
-
-    function normalizePreferredMotoSpeed(speedKmh){
-      const n = Number(speedKmh);
-      if (!Number.isFinite(n) || n < 0) return null;
-      if (n <= ETA_MIN_MOVING_SPEED_KMH) return 0;
-      if (n > ETA_MAX_REASONABLE_MOTO_SPEED_KMH) return null;
-      return Math.round(n * 10) / 10;
-    }
-
-    function getPreferredDriverSpeedKmh(src){
-      const bag = src || {};
-      const a = normalizePreferredMotoSpeed(bag.traccarSpeedKmh);
-      if (Number.isFinite(a) && a >= ETA_MIN_MOVING_SPEED_KMH) return a;
-      const b = normalizePreferredMotoSpeed(bag.computedSpeedKmh);
-      if (Number.isFinite(b) && b >= ETA_MIN_MOVING_SPEED_KMH) return b;
-      const c = normalizePreferredMotoSpeed(bag.speedKmh);
-      if (Number.isFinite(c) && c >= ETA_MIN_MOVING_SPEED_KMH) return c;
-      return ETA_FALLBACK_SPEED_KMH;
-    }
-
-    function calcEtaMinutes(distanceM, speedKmh, fallbackSpeedKmh){
-      const d = Number(distanceM);
-      if (!Number.isFinite(d) || d < 0) return null;
-      const fallback = Number.isFinite(Number(fallbackSpeedKmh)) ? Number(fallbackSpeedKmh) : ETA_FALLBACK_SPEED_KMH;
-      const liveSpeed = Number(speedKmh);
-      const usedSpeed = (Number.isFinite(liveSpeed) && liveSpeed > ETA_MIN_MOVING_SPEED_KMH) ? liveSpeed : fallback;
-      if (!Number.isFinite(usedSpeed) || usedSpeed <= 0) return null;
-      return Math.max(1, Math.round(((d / 1000) / usedSpeed) * 60));
-    }
-
-    function formatEtaMinutes(mins){
-      const n = Number(mins);
-      if (!Number.isFinite(n) || n <= 0) return '—';
-
-      const total = Math.max(1, Math.round(n));
-      if (total < 60) {
-        if (total === 1) return 'دقيقة واحدة';
-        if (total === 2) return 'دقيقتان';
-        return `${total} دقائق`;
-      }
-
-      const h = Math.floor(total / 60);
-      const m = total % 60;
-
-      let hourText = '';
-      if (h === 1) hourText = 'ساعة واحدة';
-      else if (h === 2) hourText = 'ساعتان';
-      else hourText = `${h} ساعات`;
-
-      if (!m) return hourText;
-      if (m === 1) return `${hourText} و دقيقة واحدة`;
-      if (m === 2) return `${hourText} و دقيقتان`;
-      return `${hourText} و ${m} دقائق`;
-    }
-
-    function formatMoneyIqd(value){
-      const n = Number(String(value ?? '').replace(/[^\d.\-]/g,''));
-      if (!Number.isFinite(n)) return '—';
-      try {
-        return new Intl.NumberFormat('ar-IQ').format(n) + ' د.ع';
-      } catch (_) {
-        return Math.round(n) + ' د.ع';
-      }
-    }
-
-    function pickInvoiceAmount(order){
-      if (!order || typeof order !== 'object') return null;
-      const keys = [
-        'adminInvoiceAmount','invoiceAmount','invoiceTotal','totalAmount','totalPrice','grandTotal',
-        'amount','price','finalPrice','orderTotal','billAmount','billTotal','total',
-        'priceAfterDiscount','finalAmount','finalAmountIQD','deliveredCash'
-      ];
-      for (const k of keys){
-        const v = order[k];
-        if (v != null && String(v).trim() !== ''){
-          const n = Number(String(v).replace(/[^\d.\-]/g,''));
-          if (Number.isFinite(n)) return n;
-        }
-      }
-      return null;
-    }
-
-    function formatDate(ts){
-      const ms = tsToMs(ts);
-      if (!ms) return '—';
-      return new Date(ms).toLocaleString('ar-IQ');
-    }
-
-    function getOrderSavedSpeedKmh(order){
-      if (!order || typeof order !== 'object') return null;
-      const keys = ['speedKmh', 'driverSpeedKmh', 'liveSpeedKmh'];
-      for (const k of keys){
-        const n = Number(order[k]);
-        if (Number.isFinite(n) && n >= 0) return Math.round(n);
-      }
-      return null;
-    }
-
-    function getOrderSpeedInfo(order){
-      const liveLoc = driversLocationsCache[String(order?.assignedDriverId || '')] || null;
-      const savedSpeedKmh = getOrderSavedSpeedKmh(order);
-      const liveSpeedKmh = normalizePreferredMotoSpeed(
-        liveLoc && (liveLoc.traccarSpeedKmh ?? liveLoc.computedSpeedKmh ?? liveLoc.speedKmh)
-      );
-
-      let speedKmh = null;
-      if (Number.isFinite(savedSpeedKmh)) speedKmh = savedSpeedKmh;
-      else if (Number.isFinite(liveSpeedKmh)) speedKmh = Math.round(liveSpeedKmh);
-
-      const savedText = String(order?.speedText || '').trim();
-      let speedText = '—';
-      if (savedText && savedText !== '—') {
-        speedText = savedText;
-      } else if (Number.isFinite(speedKmh)) {
-        speedText = formatSpeedKmh(speedKmh);
-      }
-
-      return { speedKmh, speedText };
-    }
-
-    function formatEtaWithSpeed(etaText, speedText){
-      const eta = String(etaText || '—').trim() || '—';
-      const speed = String(speedText || '—').trim();
-      if (!speed || speed === '—') return eta;
-      if (eta === 'تم التسليم' || eta === 'تم إرجاع الطلب') return eta;
-      return `${eta} • ${speed}`;
-    }
-
-
-    function getEtaStorageKey(order){
-      const token = getToken() || 'no_token';
-      const orderId = String((order && (order.id || order.orderId)) || 'no_order');
-      return `${ETA_STORAGE_PREFIX}${token}_${orderId}`;
-    }
-
-    function loadEtaMemory(order){
-      try {
-        const raw = localStorage.getItem(getEtaStorageKey(order));
-        etaMemory = raw ? JSON.parse(raw) : null;
-      } catch (_) {
-        etaMemory = null;
-      }
-      return etaMemory;
-    }
-
-    function saveEtaMemory(order, bag){
-      if (!order || !bag) return;
-      etaMemory = {
-        etaText: bag.etaText || '—',
-        etaMin: Number.isFinite(Number(bag.etaMin)) ? Number(bag.etaMin) : null,
-        isNearby: !!bag.isNearby,
-        source: bag.source || 'computed',
-        distanceM: Number.isFinite(Number(bag.distanceM)) ? Number(bag.distanceM) : null,
-        speedKmh: Number.isFinite(Number(bag.speedKmh)) ? Number(bag.speedKmh) : null,
-        speedText: bag.speedText || '—',
-        computedAt: Date.now()
-      };
-      try {
-        localStorage.setItem(getEtaStorageKey(order), JSON.stringify(etaMemory));
-      } catch (_) {}
-    }
-
-    function smoothEtaBag(order, freshBag, liveLoc){
-      if (!freshBag) return freshBag;
-      const now = Date.now();
-      const old = loadEtaMemory(order);
-      const currentMin = Number.isFinite(Number(freshBag.etaMin)) ? Number(freshBag.etaMin) : null;
-      const oldMin = old && Number.isFinite(Number(old.etaMin)) ? Number(old.etaMin) : null;
-      const liveSpeed = normalizePreferredMotoSpeed(liveLoc && (liveLoc.traccarSpeedKmh ?? liveLoc.computedSpeedKmh ?? liveLoc.speedKmh));
-      const stopped = Number.isFinite(liveSpeed) && liveSpeed <= ETA_MIN_MOVING_SPEED_KMH;
-
-      let result = { ...freshBag };
-
-      if (old && (now - Number(old.computedAt || 0) < ETA_RECALC_EVERY_MS) && old.etaText && old.etaText !== '—') {
-        result = { ...result, ...old, source: old.source || result.source || 'smoothed' };
-      }
-
-      if (Number.isFinite(currentMin) && Number.isFinite(oldMin)) {
-        let nextMin = currentMin;
-
-        if (stopped && currentMin > oldMin) {
-          nextMin = oldMin;
-        }
-
-        if (Math.abs(currentMin - oldMin) > ETA_SMOOTH_MAX_JUMP_MIN) {
-          nextMin = currentMin > oldMin ? oldMin + ETA_SMOOTH_MAX_JUMP_MIN : oldMin - ETA_SMOOTH_MAX_JUMP_MIN;
-        }
-
-        if (stopped) {
-          nextMin = Math.min(nextMin, oldMin + ETA_FREEZE_WHEN_STOPPED_MIN);
-        }
-
-        nextMin = Math.max(1, Math.round(nextMin));
-        result.etaMin = nextMin;
-        result.etaText = formatEtaMinutes(nextMin);
-        result.source = 'smoothed';
-      }
-
-      if (result.isNearby || String(order.status || '') === 'nearby') {
-        result.etaMin = 0;
-        result.etaText = 'قريب جداً';
-      }
-      if (String(order.status || '') === 'delivered') {
-        result.etaMin = 0;
-        result.etaText = 'تم التسليم';
-      }
-      if (String(order.status || '') === 'returned') {
-        result.etaMin = null;
-        result.etaText = 'تم إرجاع الطلب';
-      }
-
-      saveEtaMemory(order, result);
-      return result;
-    }
-
-    async function fetchOsrmRouteInfo(originLat, originLng, destLat, destLng){
-      const url = `${OSRM_ROUTE_API_BASE}/${Number(originLng)},${Number(originLat)};${Number(destLng)},${Number(destLat)}?overview=false&alternatives=false&steps=false&annotations=false`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('osrm route failed: ' + res.status);
-      const json = await res.json();
-      const route = json && Array.isArray(json.routes) ? json.routes[0] : null;
-      if (!route) return null;
-
-      const distanceM = Number(route.distance);
-      const durationSec = Number(route.duration);
-      const etaMin = Number.isFinite(durationSec) ? Math.max(1, Math.round(durationSec / 60)) : null;
-
-      return {
-        source: 'osrm',
-        distanceM: Number.isFinite(distanceM) ? distanceM : null,
-        etaMin,
-        trafficText: 'حسب الطرق الفعلية'
-      };
-    }
-
-    async function computeOrderEta(order){
-      if (!order) return { etaText:'—', isNearby:false, distanceM:null };
-      if (String(order.status || '') === 'nearby') return { etaText:'قريب جداً', isNearby:true, distanceM:0, speedText:'—', speedKmh:null };
-      if (String(order.status || '') === 'delivered') return { etaText:'تم التسليم', isNearby:false, distanceM:0, speedText:'—', speedKmh:null };
-      if (String(order.status || '') === 'returned') return { etaText:'تم إرجاع الطلب', isNearby:false, distanceM:null, speedText:'—', speedKmh:null };
-
-      const loc = driversLocationsCache[String(order.assignedDriverId || '')] || null;
-      if (!loc) return { etaText:'حوالي 10-15 دقيقة', isNearby:false, distanceM:null, speedText:'—', speedKmh:null };
-
-      const lat1 = Number(loc.lat), lng1 = Number(loc.lng), lat2 = Number(order.lat), lng2 = Number(order.lng);
-      if (![lat1,lng1,lat2,lng2].every(Number.isFinite)) {
-        return { etaText:'حوالي 10-15 دقيقة', isNearby:false, distanceM:null, speedText:'—', speedKmh:null };
-      }
-
-      const straightDistanceM = haversineMeters(lat1, lng1, lat2, lng2);
-      const isNearby = straightDistanceM <= DELIVERY_ALLOWED_METERS;
-      if (isNearby) return { etaText:'قريب جداً', isNearby:true, distanceM:straightDistanceM, speedText: formatSpeedKmh(getPreferredDriverSpeedKmh(loc)), speedKmh: getPreferredDriverSpeedKmh(loc) };
-
-      try {
-        const routeInfo = await fetchOsrmRouteInfo(lat1, lng1, lat2, lng2);
-        if (routeInfo && Number.isFinite(routeInfo.etaMin)) {
-          return {
-            etaText: formatEtaMinutes(routeInfo.etaMin),
-            isNearby:false,
-            distanceM: routeInfo.distanceM,
-            etaMin: routeInfo.etaMin,
-            routeModeText: routeInfo.trafficText || '',
-            speedText: formatSpeedKmh(getPreferredDriverSpeedKmh(loc)),
-            speedKmh: getPreferredDriverSpeedKmh(loc)
-          };
-        }
-      } catch (_) {}
-
-      const speedKmh = getPreferredDriverSpeedKmh(loc);
-      const etaMin = calcEtaMinutes(straightDistanceM, speedKmh, ETA_FALLBACK_SPEED_KMH);
-      return {
-        etaText: Number.isFinite(etaMin) ? formatEtaMinutes(etaMin) : 'حوالي 10-15 دقيقة',
-        isNearby:false,
-        distanceM:straightDistanceM,
-        etaMin,
-        speedText: formatSpeedKmh(speedKmh),
-        speedKmh
-      };
-    }
-
-    function driverNameById(id){
-      const meta = driversMetaCache[String(id || '')] || {};
-      return meta.name || id || '—';
-    }
-
-    function showError(msg){
-      pageError.style.display = 'block';
-      pageError.textContent = msg;
-    }
-
-    function clearError(){
-      pageError.style.display = 'none';
-      pageError.textContent = '';
-    }
-
-    function getAllOrdersFlat(){
-      const out = [];
-      const root = ordersRootCache || {};
-      Object.entries(root).forEach(([key, val]) => {
-        if (!val || typeof val !== 'object') return;
-
-        const looksLikeSingleOrder = (
-          val.clientId != null || val.clientName != null || val.assignedDriverId != null || val.status != null
-        );
-
-        if (looksLikeSingleOrder) {
-          out.push({ id: key, ...(val || {}) });
-          return;
-        }
-
-        Object.entries(val).forEach(([orderId, orderVal]) => {
-          if (!orderVal || typeof orderVal !== 'object') return;
-          out.push({ id: orderId, ...(orderVal || {}), workDate: orderVal.workDate || key });
-        });
-      });
-      return out;
-    }
-
-    function getOrderRank(status){
-      const s = String(status || '').trim();
-      if (s === 'nearby') return 4;
-      if (s === 'registered') return 3;
-      if (s === 'delivered') return 2;
-      if (s === 'returned') return 1;
-      return 0;
-    }
-
-    function getClientOrders(clientId){
-      const list = getAllOrdersFlat().filter(o => String(o.clientId || '') === String(clientId || ''));
-      list.sort((a, b) => {
-        const ra = getOrderRank(a.status);
-        const rb = getOrderRank(b.status);
-        if (rb !== ra) return rb - ra;
-        const ta = tsToMs(a.updatedAt || a.deliveredAt || a.returnedAt || a.nearbyAt || a.createdAt || 0);
-        const tb = tsToMs(b.updatedAt || b.deliveredAt || b.returnedAt || b.nearbyAt || b.createdAt || 0);
-        return tb - ta;
-      });
-      return list;
-    }
-
-    function chooseBestOrder(clientId){
-      return getClientOrders(clientId)[0] || null;
-    }
-
-    function chooseDisplayOrders(clientId){
-      const list = getClientOrders(clientId);
-      if (!list.length) return [];
-      const active = list.filter(o => ['registered','nearby'].includes(String(o.status || 'registered')));
-      return active.length ? active : list.slice(0, 5);
-    }
-
-    function statusText(status){
-      const s = String(status || 'registered');
-      if (s === 'nearby') return 'المندوب قريب';
-      if (s === 'delivered') return 'تم التسليم';
-      if (s === 'returned') return 'راجع';
-      return 'الطلب مسجل';
-    }
-
-    function getOrderDisplayName(order, idx){
-      const candidates = [order.orderNo, order.orderNumber, order.invoiceNo, order.invoiceNumber, order.number, order.seq, order.id];
-      const raw = candidates.find(v => v != null && String(v).trim() !== '');
-      return raw ? `طلب ${String(raw).trim()}` : `طلب ${idx + 1}`;
-    }
-
-    function applyStatusUi(finalStatus){
-      const s = String(finalStatus || 'registered');
-      if (s === 'nearby') {
-        statusBadge.className = 'badge near';
-        statusBadge.textContent = 'المندوب قريب';
-      } else if (s === 'delivered') {
-        statusBadge.className = 'badge done';
-        statusBadge.textContent = 'تم التسليم';
-      } else if (s === 'returned') {
-        statusBadge.className = 'badge ret';
-        statusBadge.textContent = 'راجع';
-      } else {
-        statusBadge.className = 'badge reg';
-        statusBadge.textContent = 'الطلب مسجل';
-      }
-    }
-
-    function buildTimeline(finalStatus, driverName, etaBag){
-      const isNearby = !!(etaBag && etaBag.isNearby);
-      return `
-        <div class="step ${['registered','nearby','delivered','returned'].includes(finalStatus) ? 'active' : ''}">
-          <div class="dot"></div>
-          <div>
-            <div class="ttl">خرج الطلب مع المندوب</div>
-            <div class="meta">المندوب: ${escapeHtml(driverName || '—')}</div>
-          </div>
-        </div>
-        <div class="step ${finalStatus === 'nearby' || finalStatus === 'delivered' || isNearby ? 'active' : ''}">
-          <div class="dot"></div>
-          <div>
-            <div class="ttl">المندوب قريب</div>
-            <div class="meta">${finalStatus === 'nearby' || isNearby ? 'المندوب ضمن نطاق الوصول الآن.' : 'سيظهر هذا التنبيه تلقائياً عند اقترابه.'}</div>
-          </div>
-        </div>
-        <div class="step ${finalStatus === 'delivered' ? 'active' : ''}">
-          <div class="dot"></div>
-          <div>
-            <div class="ttl">تم التسليم</div>
-            <div class="meta">${finalStatus === 'delivered' ? 'تم التسليم بنجاح' : 'بانتظار التسليم'}</div>
-          </div>
-        </div>
-        <div class="step ${finalStatus === 'returned' ? 'active' : ''}">
-          <div class="dot"></div>
-          <div>
-            <div class="ttl">الطلب راجع</div>
-            <div class="meta">${finalStatus === 'returned' ? 'تم إرجاع الطلب' : 'لا يوجد إرجاع مسجل'}</div>
-          </div>
-        </div>`;
-    }
-
-    function buildOrderBadge(status){
-      const s = String(status || 'registered');
-      const cls = s === 'nearby' ? 'near' : (s === 'delivered' ? 'done' : (s === 'returned' ? 'ret' : 'reg'));
-      return `<span class="badge ${cls} order-status">${escapeHtml(statusText(s))}</span>`;
-    }
-
-    async function resolveOrderPresentation(order){
-      const finalStatus = String(order.status || 'registered');
-      const driverName = order.assignedDriverName || driverNameById(order.assignedDriverId);
-      const speedInfo = getOrderSpeedInfo(order);
-      let etaBag = {
-        etaText: String(order.etaText || '—'),
-        etaMin: Number.isFinite(Number(order.etaMinutes)) ? Number(order.etaMinutes) : null,
-        isNearby: finalStatus === 'nearby',
-        distanceM: null,
-        speedKmh: speedInfo.speedKmh,
-        speedText: speedInfo.speedText,
-        source: (order.etaText || Number.isFinite(Number(order.etaMinutes))) ? 'saved' : 'computed'
-      };
-      const hasManagerEta = (String(order.etaText || '').trim() && String(order.etaText || '').trim() !== '—') || Number.isFinite(Number(order.etaMinutes));
-      if (!hasManagerEta) {
-        try { etaBag = await computeOrderEta(order); } catch (_) {}
-      } else {
-        etaBag.speedKmh = speedInfo.speedKmh;
-        etaBag.speedText = speedInfo.speedText;
-      }
-      const liveLoc = driversLocationsCache[String(order.assignedDriverId || '')] || null;
-      etaBag = smoothEtaBag(order, etaBag, liveLoc);
-      if (!etaBag.speedText || etaBag.speedText === '—') {
-        etaBag.speedText = speedInfo.speedText;
-      }
-      if (!Number.isFinite(Number(etaBag.speedKmh)) && Number.isFinite(Number(speedInfo.speedKmh))) {
-        etaBag.speedKmh = speedInfo.speedKmh;
-      }
-      return {
-        order,
-        finalStatus,
-        driverName,
-        invoiceAmount: pickInvoiceAmount(order),
-        etaBag,
-        speedInfo: {
-          speedKmh: Number.isFinite(Number(etaBag.speedKmh)) ? Number(etaBag.speedKmh) : speedInfo.speedKmh,
-          speedText: etaBag.speedText || speedInfo.speedText || '—'
-        },
-        stamp: tsToMs(order.updatedAt || order.deliveredAt || order.returnedAt || order.nearbyAt || order.createdAt || 0)
-      };
-    }
-
-    function renderOrdersList(presentations){
-      if (!ordersList) return;
-      if (!presentations || !presentations.length) {
-        ordersList.innerHTML = '<div class="muted center">لا توجد طلبات لعرضها حالياً.</div>';
-        return;
-      }
-      ordersList.innerHTML = presentations.map((item, idx) => {
-        const order = item.order || {};
-        const workDate = order.workDate || '—';
-        const amount = item.invoiceAmount != null ? formatMoneyIqd(item.invoiceAmount) : '—';
-        const etaText = item.etaBag && item.etaBag.etaText ? item.etaBag.etaText : '—';
-        const speedText = item.speedInfo && item.speedInfo.speedText ? item.speedInfo.speedText : '—';
-        const etaAndSpeedText = formatEtaWithSpeed(etaText, speedText);
-        const driverText = item.driverName || '—';
-        const updatedText = item.stamp ? formatDate(item.stamp) : '—';
-        return `
-          <div class="order-card">
-            <div class="order-top">
-              <div class="order-title">${escapeHtml(getOrderDisplayName(order, idx))}</div>
-              <div>${buildOrderBadge(item.finalStatus)}</div>
-            </div>
-            <div class="order-grid">
-              <div class="order-mini"><div class="k">المندوب</div><div class="v">${escapeHtml(driverText)}</div></div>
-              <div class="order-mini"><div class="k">الوصول المتوقع / السرعة</div><div class="v">${escapeHtml(etaAndSpeedText)}</div></div>
-              <div class="order-mini"><div class="k">مبلغ الطلب</div><div class="v">${escapeHtml(amount)}</div></div>
-              <div class="order-mini"><div class="k">تاريخ الطلب</div><div class="v">${escapeHtml(workDate)}</div></div>
-              <div class="order-mini"><div class="k">آخر تحديث</div><div class="v">${escapeHtml(updatedText)}</div></div>
-            </div>
-          </div>`;
-      }).join('');
-    }
-
-    async function render(){
-      if (!activeClient) return;
-      clearError();
-      clientValue.textContent = activeClient.name || 'زبون';
-
-      const displayOrders = chooseDisplayOrders(activeClient.id);
-      activeOrder = displayOrders[0] || chooseBestOrder(activeClient.id) || null;
-
-      if (!displayOrders.length) {
-        statusBadge.className = 'badge reg';
-        statusBadge.textContent = 'لا يوجد طلب حالي';
-        etaValue.textContent = '—';
-        driverValue.textContent = '—';
-        speedValue.textContent = '—';
-        invoiceValue.textContent = '—';
-        pageSub.textContent = 'لا يوجد طلب حالي أو سابق مرتبط بهذا الزبون.';
-        nearbyNotice.className = 'notice';
-        nearbyNotice.textContent = 'المندوب قريب منك الآن.';
-        timeline.innerHTML = '';
-        if (ordersList) ordersList.innerHTML = '<div class="muted center">لا توجد طلبات لعرضها حالياً.</div>';
-        lastUpdated.textContent = '';
-        return;
-      }
-
-      const presentations = [];
-      for (const order of displayOrders) {
-        presentations.push(await resolveOrderPresentation(order));
-      }
-
-      const main = presentations[0];
-      const activeCount = presentations.filter(x => ['registered','nearby'].includes(String(x.finalStatus || 'registered'))).length;
-      const uniqueDrivers = Array.from(new Set(presentations.map(x => String(x.driverName || '').trim()).filter(Boolean)));
-      const totalInvoice = presentations.reduce((sum, x) => sum + (Number.isFinite(Number(x.invoiceAmount)) ? Number(x.invoiceAmount) : 0), 0);
-      const hasAnyInvoice = presentations.some(x => Number.isFinite(Number(x.invoiceAmount)));
-      const anyNearby = presentations.some(x => x.finalStatus === 'nearby' || (x.etaBag && x.etaBag.isNearby));
-      const latestStamp = Math.max(...presentations.map(x => x.stamp || 0), 0);
-
-      if (presentations.length > 1) {
-        statusBadge.className = 'badge reg';
-        statusBadge.textContent = activeCount > 1 ? `${activeCount} طلبات حالية` : `${presentations.length} طلبات`;
-      } else {
-        applyStatusUi(main.finalStatus);
-      }
-
-      const mainEtaText = presentations.length > 1
-        ? (main.etaBag && main.etaBag.etaText ? `${main.etaBag.etaText} (الأقرب)` : '—')
-        : ((main.etaBag && main.etaBag.etaText) || '—');
-
-      etaValue.textContent = mainEtaText;
-      speedValue.textContent = presentations.length > 1
-        ? ((main.speedInfo && main.speedInfo.speedText) ? `${main.speedInfo.speedText} (للأقرب)` : '—')
-        : ((main.speedInfo && main.speedInfo.speedText) || '—');
-
-      driverValue.textContent = uniqueDrivers.length > 1
-        ? uniqueDrivers.join('، ')
-        : (main.driverName || '—');
-
-      invoiceValue.textContent = hasAnyInvoice
-        ? (presentations.length > 1 ? formatMoneyIqd(totalInvoice) : formatMoneyIqd(main.invoiceAmount))
-        : '—';
-
-      if (presentations.length > 1) {
-        pageSub.textContent = `لديك ${presentations.length} طلبات مرتبطة بهذا الرابط. ستظهر تفاصيل كل طلب مع المندوب ومبلغ الفاتورة ووقت الوصول.`;
-      } else if (main.finalStatus === 'delivered') {
-        pageSub.textContent = 'تم تسليم الطلب بنجاح.';
-      } else if (main.finalStatus === 'returned') {
-        pageSub.textContent = 'تم إرجاع الطلب.';
-      } else if (main.finalStatus === 'nearby' || (main.etaBag && main.etaBag.isNearby)) {
-        pageSub.textContent = 'المندوب قريب منك الآن.';
-      } else {
-        pageSub.textContent = 'يجري متابعة الطلب حالياً.';
-      }
-
-      if (anyNearby) {
-        nearbyNotice.className = 'notice warn show';
-        nearbyNotice.textContent = presentations.length > 1 ? 'يوجد طلب واحد على الأقل والمندوب قريب منك الآن.' : 'المندوب قريب منك الآن.';
-      } else {
-        nearbyNotice.className = 'notice';
-      }
-
-      timeline.innerHTML = buildTimeline(main.finalStatus, main.driverName, main.etaBag);
-      renderOrdersList(presentations);
-      lastUpdated.textContent = latestStamp ? `آخر تحديث: ${formatDate(latestStamp)}` : '';
-    }
-    function bindData(){
-      db.ref('clients').on('value', snap => {
-        clientsCache = snap.val() || {};
-        const token = getToken();
-        const match = Object.entries(clientsCache).find(([_, c]) => c && String(c.trackingToken || '').trim() === token);
-        if (!token) {
-          showError('رابط التتبع غير مكتمل.');
-          pageSub.textContent = 'هذا الرابط لا يحتوي على رمز تتبع.';
-          return;
-        }
-        if (!match) {
-          activeClient = null;
-          clientValue.textContent = '—';
-          driverValue.textContent = '—';
-          etaValue.textContent = '—';
-          speedValue.textContent = '—';
-          invoiceValue.textContent = '—';
-          statusBadge.className = 'badge ret';
-          statusBadge.textContent = 'الرابط غير معروف';
-          pageSub.textContent = 'تعذر العثور على زبون مرتبط بهذا الرابط.';
-          showError('هذا الرابط غير موجود أو لم يتم تفعيله بعد.');
-          timeline.innerHTML = '';
-          return;
-        }
-        activeClient = { id: match[0], ...(match[1] || {}) };
-        render();
-      });
-
-      db.ref('orders').on('value', snap => {
-        ordersRootCache = snap.val() || {};
-        render();
-      });
-
-      db.ref('driversMeta').on('value', snap => {
-        driversMetaCache = snap.val() || {};
-        render();
-      });
-
-      db.ref('driversLocations').on('value', snap => {
-        driversLocationsCache = snap.val() || {};
-        render();
-      });
-    }
-
-    bindData();
+    bind();
   </script>
 </body>
 </html>
