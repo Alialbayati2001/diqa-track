@@ -258,12 +258,12 @@
     function updateMap(card,o){
       const own=coords(o.destination),current=live(o)?coords(o.driverLocation):null;
       const other=live(o)?Object.values(o.otherStops||{}).map(coords).filter(Boolean):[];
-      card.caption.textContent=!own?'إحداثيات محلّك غير متوفرة في بيانات التتبع المنشورة على Firebase. ستظهر الخريطة تلقائياً عند توفرها.':!current?'موقع محلّك ظاهر؛ موقع المندوب غير متاح أو غير حديث.':'موقع المندوب مباشر حسب آخر تحديث. الدوائر البرتقالية مواقع تقريبية لطلبات أخرى مع نفس المندوب، وليست ترتيب التوصيل.';
+      card.caption.textContent=!own?'إحداثيات محلّك غير متوفرة في بيانات التتبع المنشورة على Firebase. ستظهر الخريطة تلقائياً عند توفرها.':!current?(live(o)?'موقع محلّك ظاهر؛ بيانات المندوب حديثة لكن إحداثياته غير متوفرة في بيانات التتبع.':'موقع محلّك ظاهر؛ موقع المندوب غير متاح أو غير حديث.'):'موقع المندوب مباشر حسب آخر تحديث. الدوائر البرتقالية مواقع تقريبية لطلبات أخرى مع نفس المندوب، وليست ترتيب التوصيل.';
       card.node.querySelector('.map-legend').style.display=own||current?'flex':'none';
       if(!window.L){card.caption.textContent='تعذر تحميل مكتبة الخريطة. حاول تحديث الصفحة.';card.mapNode.hidden=true;card.button.hidden=true;card.node.querySelector('.map-legend').style.display='none';return;}
       if(!own&&!current){card.mapNode.hidden=true;card.button.hidden=true;if(card.map){card.map.remove();card.map=null;card.layer=null;}card.mapSig='';card.hadCurrent=false;return;}
       card.mapNode.hidden=false;card.button.hidden=false;
-      if(!card.map){card.map=L.map(card.mapNode,{scrollWheelZoom:false,attributionControl:true});L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(card.map);card.layer=L.layerGroup().addTo(card.map);card.map.setView(own||current,14);card.fitNext=true;}
+      if(!card.map){card.map=L.map(card.mapNode,{scrollWheelZoom:false,attributionControl:true});L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,referrerPolicy:'origin',updateWhenIdle:true,keepBuffer:2,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(card.map);card.layer=L.layerGroup().addTo(card.map);card.map.setView(own||current,14);card.fitNext=true;}
       if(current&&!card.hadCurrent)card.fitNext=true;card.hadCurrent=!!current;const sig=JSON.stringify([own,current,other]);if(card.mapSig===sig&&!card.fitNext)return;card.mapSig=sig;card.layer.clearLayers();
       const bounds=[];
       if(own){L.marker(own,{icon:markerIcon('client')}).bindTooltip('محلّك',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);bounds.push(own);}
