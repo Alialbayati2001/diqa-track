@@ -3,11 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="referrer" content="no-referrer" />
-  <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex,nofollow" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>متابعة الطلب - Diqa Maps</title>
-  <meta name="referrer" content="no-referrer" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous" />
   <style>
     :root{
       --bg:#0f172a;
@@ -23,6 +22,7 @@
       --white:#fff;
     }
     *{box-sizing:border-box}
+    [hidden]{display:none!important}
     body{
       margin:0;
       font-family:Tahoma,Arial,sans-serif;
@@ -138,6 +138,21 @@
     .order-mini .k{font-size:11px;color:var(--muted);margin-bottom:6px}
     .order-mini .v{font-size:16px;font-weight:800;line-height:1.5}
 
+    .wrap{max-width:920px}
+    .map-shell{margin-top:14px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--card-2)}
+    .order-map{height:310px;direction:ltr;background:#1e293b;z-index:0}
+    .map-caption{font-size:12px;color:var(--muted);line-height:1.8;padding:10px 12px}
+    .map-legend{display:flex;flex-wrap:wrap;gap:10px;padding:10px 12px;font-size:12px;color:var(--text)}
+    .legend-dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-left:4px}
+    .map-marker{border:2px solid white;border-radius:50%;display:flex;align-items:center;justify-content:center;color:white;font-size:18px;box-shadow:0 3px 12px #0008}
+    .map-marker.driver{background:#2563eb}.map-marker.client{background:#16a34a}
+    .map-marker span{line-height:1}
+    .map-recenter{margin:0 12px 10px;border:1px solid var(--line);background:#24334c;color:var(--text);border-radius:8px;padding:7px 12px;cursor:pointer;font:inherit;font-size:12px}
+    .history-box{margin-top:20px}.history-box summary{cursor:pointer;color:var(--muted);padding:10px 0;font-weight:700}
+    .active-order{border-color:#315378}.order-card .timeline{margin-top:12px;gap:6px}.order-card .step{padding:8px 10px}
+    .order-card .step .ttl{font-size:13px}.order-card .step .meta{font-size:11px}
+    .leaflet-tooltip{font-family:Tahoma,Arial,sans-serif;direction:rtl}
+    @media(max-width:520px){.wrap{padding:9px}.hero{padding:13px}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{padding:12px}.value{font-size:18px}.value.sm{font-size:16px}.order-map{height:270px}.order-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.order-mini .v{font-size:14px}}
   </style>
 </head>
 <body>
@@ -161,7 +176,7 @@
           <div id="speed-value" class="value">—</div>
         </div>
         <div class="card">
-          <div class="label">المندوب</div>
+          <div class="label">مندوب الطلب الحالي</div>
           <div id="driver-value" class="value sm">—</div>
         </div>
         <div class="card">
@@ -169,7 +184,7 @@
           <div id="client-value" class="value sm">—</div>
         </div>
         <div class="card">
-          <div class="label">مبلغ الفاتورة</div>
+          <div class="label">إجمالي الطلبات الحالية</div>
           <div id="invoice-value" class="value sm">—</div>
         </div>
       </div>
@@ -180,15 +195,20 @@
       <div class="timeline" id="timeline"></div>
 
       <div class="orders-box">
-        <div class="orders-head">تفاصيل الطلبات</div>
+        <div class="orders-head">طلبات قيد التوصيل</div>
         <div class="orders-list" id="orders-list"></div>
       </div>
 
+      <details class="history-box" id="history-box" hidden>
+        <summary id="history-title">الطلبات السابقة</summary>
+        <div class="orders-list" id="history-list"></div>
+      </details>
       <div class="footer" id="last-updated">—</div>
     </div>
   </div>
 
-  <!-- DIQA: reads only customerTrackingV1/SHA256(token). A trusted backend must publish this node; never expose admin credentials in HTML. -->
+  <!-- DIQA single HTML: all page UI, map and Firebase listener are contained here. The existing trusted Firebase publisher must include destination, driverLocation and otherStops for active orders. Never place private service credentials here. -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-database.js"></script>
   <script>
@@ -220,7 +240,7 @@
     function eta(o){if(o.status==='delivered')return 'تم التسليم';if(o.status==='returned')return 'تم إرجاع الطلب';if(!active(o))return '—';if(!live(o))return 'بانتظار تحديث الموقع';if(nearby(o))return 'قريب جداً';const n=number(o.etaMinutes);if(n===null||n<1)return 'غير متاح حالياً';const h=Math.floor(n/60),m=n%60;return 'حوالي '+(h?h+' ساعة'+(m?' و ':''):'')+(m?m+' دقيقة':'')+(o.etaSource==='approx'?' (تقديري)':'');}
     function speed(o){const n=number(o.speedKmh);return active(o)&&live(o)&&n!==null?(n===0?'متوقف / بطيء':n+' كم/س'):'—';}
     function notice(msg){el('page-error').textContent=msg||'';el('page-error').style.display=msg?'block':'none';}
-    function reset(msg,err){for(const id of ['eta-value','speed-value','driver-value','client-value','invoice-value'])el(id).textContent='—';el('status-badge').className='badge '+(err?'ret':'reg');el('status-badge').textContent=msg;el('page-sub').textContent=msg;el('timeline').innerHTML='';el('orders-list').innerHTML='';el('nearby-notice').className='notice';el('last-updated').textContent='';notice(err||'');}
+    function reset(msg,err){for(const id of ['eta-value','speed-value','driver-value','client-value','invoice-value'])el(id).textContent='—';el('status-badge').className='badge '+(err?'ret':'reg');el('status-badge').textContent=msg;el('page-sub').textContent=msg;el('timeline').innerHTML='';clearActiveCards();el('orders-list').innerHTML='';el('history-box').hidden=true;el('history-list').innerHTML='';renderKey='';el('nearby-notice').className='notice';el('last-updated').textContent='';notice(err||'');}
     function badge(o){return '<span class="badge '+(classes[o.status]||'reg')+' order-status">'+escapeHtml(label(o))+'</span>';}
     function steps(o){return [
       [active(o)||o.status==='delivered'||o.status==='returned','الطلب مسجل',o.driverName&&o.driverName!=='—'?'المندوب: '+o.driverName:'بانتظار تعيين المندوب'],
@@ -228,22 +248,61 @@
       [o.status==='delivered','تم التسليم',o.status==='delivered'?'تم التسليم بنجاح':'بانتظار التسليم'],
       [o.status==='returned','الطلب راجع',o.status==='returned'?'تم إرجاع الطلب':'لا يوجد إرجاع مسجل']
     ].map(([on,t,m])=>'<div class="step '+(on?'active':'')+'"><div class="dot"></div><div><div class="ttl">'+escapeHtml(t)+'</div><div class="meta">'+escapeHtml(m)+'</div></div></div>').join('');}
+    // Only use the customer's own authorized Firebase projection. Never read the private roots.
+    const activeCards=new Map();
+    function coords(v){const a=number(v?.lat),b=number(v?.lng);return a!==null&&b!==null&&Math.abs(a)<=90&&Math.abs(b)<=180&&(a!==0||b!==0)?[a,b]:null;}
+    function clearActiveCards(){for(const card of activeCards.values()){if(card.map)card.map.remove();card.node.remove();}activeCards.clear();}
+    function driverName(o){return o.driverName&&o.driverName!=='—'?o.driverName:'بانتظار تعيين المندوب';}
+    function orderFields(o,i,isActive){const fields=[['المندوب',driverName(o)],['الوصول المتوقع',eta(o)],...(isActive?[['سرعة المندوب',speed(o)]]:[]),['مبلغ الطلب',money(o.invoiceAmount)],['تاريخ الطلب',o.workDate||'—'],['آخر تحديث',date(o.updatedAt)]];return '<div class="order-top"><div class="order-title">طلب '+escapeHtml(o.number||i+1)+'</div><div>'+badge(o)+'</div></div><div class="order-grid">'+fields.map(([k,v])=>'<div class="order-mini"><div class="k">'+escapeHtml(k)+'</div><div class="v">'+escapeHtml(v)+'</div></div>').join('')+'</div>';}
+    function markerIcon(type){return L.divIcon({className:'map-marker '+type,html:'<span>'+ (type==='driver'?'🛵':'⌂')+'</span>',iconSize:[34,34],iconAnchor:[17,17]});}
+    function updateMap(card,o){
+      const own=coords(o.destination),current=live(o)?coords(o.driverLocation):null;
+      const other=live(o)?Object.values(o.otherStops||{}).map(coords).filter(Boolean):[];
+      card.caption.textContent=!own?'إحداثيات محلّك غير متوفرة في بيانات التتبع المنشورة على Firebase. ستظهر الخريطة تلقائياً عند توفرها.':!current?'موقع محلّك ظاهر؛ موقع المندوب غير متاح أو غير حديث.':'موقع المندوب مباشر حسب آخر تحديث. الدوائر البرتقالية مواقع تقريبية لطلبات أخرى مع نفس المندوب، وليست ترتيب التوصيل.';
+      card.node.querySelector('.map-legend').style.display=own||current?'flex':'none';
+      if(!window.L){card.caption.textContent='تعذر تحميل مكتبة الخريطة. حاول تحديث الصفحة.';card.mapNode.hidden=true;card.button.hidden=true;card.node.querySelector('.map-legend').style.display='none';return;}
+      if(!own&&!current){card.mapNode.hidden=true;card.button.hidden=true;if(card.map){card.map.remove();card.map=null;card.layer=null;}card.mapSig='';card.hadCurrent=false;return;}
+      card.mapNode.hidden=false;card.button.hidden=false;
+      if(!card.map){card.map=L.map(card.mapNode,{scrollWheelZoom:false,attributionControl:true});L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(card.map);card.layer=L.layerGroup().addTo(card.map);card.map.setView(own||current,14);card.fitNext=true;}
+      if(current&&!card.hadCurrent)card.fitNext=true;card.hadCurrent=!!current;const sig=JSON.stringify([own,current,other]);if(card.mapSig===sig&&!card.fitNext)return;card.mapSig=sig;card.layer.clearLayers();
+      const bounds=[];
+      if(own){L.marker(own,{icon:markerIcon('client')}).bindTooltip('محلّك',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);bounds.push(own);}
+      if(current){L.marker(current,{icon:markerIcon('driver')}).bindTooltip('المندوب',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);bounds.push(current);}
+      for(const pt of other){L.circle(pt,{radius:150,color:'#f59e0b',fillColor:'#f59e0b',fillOpacity:.28,weight:2,interactive:false}).addTo(card.layer);bounds.push(pt);}
+      card.fit=()=>{card.map.invalidateSize({pan:false});if(bounds.length>1)card.map.fitBounds(bounds,{padding:[30,30],maxZoom:15});else if(bounds.length===1)card.map.setView(bounds[0],15);};
+      if(card.fitNext){card.fitNext=false;requestAnimationFrame(()=>{if(card.map&&card.node.isConnected)card.fit();});}
+    }
+    function renderActive(running){
+      const root=el('orders-list'),keep=new Set();root.querySelectorAll('.empty-active').forEach(n=>n.remove());
+      running.forEach((o,i)=>{const key=String(o.key||o.number||i)+'#'+(o.key?'':i);keep.add(key);let card=activeCards.get(key);
+        if(!card){const node=document.createElement('article');node.className='order-card active-order';node.innerHTML='<div class="order-content"></div><div class="map-shell"><div class="order-map" aria-label="خريطة توصيل الطلب"></div><div class="map-legend"><span><i class="legend-dot" style="background:#2563eb"></i>المندوب</span><span><i class="legend-dot" style="background:#16a34a"></i>محلّك</span><span><i class="legend-dot" style="background:#f59e0b"></i>طلبات أخرى (تقريبية)</span></div><div class="map-caption"></div><button type="button" class="map-recenter">إعادة توسيط الخريطة</button></div><div class="timeline"></div>';card={node,map:null,layer:null,fitNext:true,mapSig:'',mapNode:node.querySelector('.order-map'),caption:node.querySelector('.map-caption'),button:node.querySelector('button')};card.button.addEventListener('click',()=>{if(card.fit&&card.map)card.fit();});activeCards.set(key,card);}
+        // Reorder only when necessary; do not rebuild the map when Firebase updates.
+        if(root.children[i]!==card.node)root.insertBefore(card.node,root.children[i]||null);
+        card.node.querySelector('.order-content').innerHTML=orderFields(o,i,true);card.node.querySelector('.timeline').innerHTML=steps(o);updateMap(card,o);
+      });
+      for(const [key,card] of activeCards){if(!keep.has(key)){if(card.map)card.map.remove();card.node.remove();activeCards.delete(key);}}
+      if(!running.length)root.innerHTML='<div class="muted center empty-active">لا توجد طلبات قيد التوصيل حالياً.</div>';
+    }
     function render(force=false){
       if(fatal){reset('تعذر فتح رابط التتبع',fatal);return;}
       if(!loaded){reset('جاري تحميل حالة الطلب…',connected?'':'بانتظار الاتصال بقاعدة البيانات');return;}
       if(!data){reset('الرابط غير مفعّل','لم تُنشر بيانات هذا الزبون بعد أو أن الرابط غير صالح. تواصل مع شركة الدقة.');return;}
-      let orders=Object.values(data.orders||{}).filter(o=>o&&typeof o==='object');
+      const orders=Object.values(data.orders||{}).filter(o=>o&&typeof o==='object');
       orders.sort((a,b)=>Number(active(b))-Number(active(a))||Number(nearby(b))-Number(nearby(a))||((live(a)?number(a.etaMinutes):null)??Infinity)-((live(b)?number(b.etaMinutes):null)??Infinity)||Number(b.updatedAt||0)-Number(a.updatedAt||0));
       const sig=JSON.stringify([data,connected,orders.map(o=>live(o))]);if(!force&&renderKey===sig)return;renderKey=sig;
       notice(connected?'':'الاتصال منقطع — المعروض آخر حالة محفوظة، وليس تحديثاً حياً.');el('client-value').textContent=data.clientName||'زبون';
       el('last-updated').textContent=data.publishedAt?'آخر تحديث للبيانات: '+date(data.publishedAt):'';
-      if(!orders.length){el('status-badge').className='badge reg';el('status-badge').textContent='لا يوجد طلب حالي';for(const id of ['eta-value','speed-value','driver-value','invoice-value'])el(id).textContent='—';el('page-sub').textContent='لا توجد طلبات مرتبطة بهذا الرابط حالياً.';el('timeline').innerHTML='';el('orders-list').innerHTML='<div class="muted center">لا توجد طلبات لعرضها حالياً.</div>';el('nearby-notice').className='notice';return;}
-      const main=orders[0],running=orders.filter(active),drivers=[...new Set(orders.map(o=>o.driverName).filter(n=>n&&n!=='—'))],amounts=(running.length?running:orders).map(o=>number(o.invoiceAmount)).filter(n=>n!==null);
-      el('status-badge').className='badge '+(orders.length>1?'reg':classes[main.status]||'reg');el('status-badge').textContent=orders.length>1?(running.length?running.length+' طلبات حالية':orders.length+' طلبات'):label(main);
-      el('eta-value').textContent=eta(main)+(running.length>1&&live(main)&&number(main.etaMinutes)!==null?' (الأقرب تقديرياً)':'');el('speed-value').textContent=speed(main);el('driver-value').textContent=drivers.join('، ')||'—';el('invoice-value').textContent=amounts.length?money(amounts.reduce((a,b)=>a+b,0))+(amounts.length<(running.length||orders.length)?' (المتاح)':'')+(running.length&&running.length!==orders.length?' (الحالية)':''):'—';
-      el('page-sub').textContent=orders.length>1?'لديك '+orders.length+' طلبات مرتبطة بهذا الرابط.':main.status==='delivered'?'تم تسليم الطلب بنجاح.':main.status==='returned'?'تم إرجاع الطلب.':nearby(main)?'المندوب قريب منك الآن.':!main.driverName||main.driverName==='—'?'بانتظار تعيين المندوب.':'يجري متابعة الطلب حالياً.';
-      const near=orders.some(nearby);el('nearby-notice').className=near?'notice warn show':'notice';el('nearby-notice').textContent=orders.length>1?'المندوب قريب من موقع أحد طلباتك الآن.':'المندوب قريب منك الآن.';el('timeline').innerHTML=steps(main);
-      el('orders-list').innerHTML=orders.map((o,i)=>{const fields=[['المندوب',o.driverName||'—'],['الوصول المتوقع / السرعة',eta(o)+(speed(o)!=='—'?' • '+speed(o):'')],['مبلغ الطلب',money(o.invoiceAmount)],['تاريخ الطلب',o.workDate||'—'],['آخر تحديث',date(o.updatedAt)]];return '<div class="order-card"><div class="order-top"><div class="order-title">طلب '+escapeHtml(o.number||i+1)+'</div><div>'+badge(o)+'</div></div><div class="order-grid">'+fields.map(([k,v])=>'<div class="order-mini"><div class="k">'+escapeHtml(k)+'</div><div class="v">'+escapeHtml(v)+'</div></div>').join('')+'</div></div>';}).join('');
+      const running=orders.filter(active),history=orders.filter(o=>!active(o)),main=running[0],amounts=running.map(o=>number(o.invoiceAmount)).filter(n=>n!==null);
+      el('status-badge').className='badge '+(running.length===1?classes[main.status]:running.length?'reg':'reg');
+      el('status-badge').textContent=running.length===1?label(main):running.length>1?running.length+' طلبات حالية':'لا توجد طلبات حالية';
+      el('driver-value').textContent=running.length===1?driverName(main):running.length>1?'لكل طلب مندوبه أدناه':'—';
+      el('eta-value').textContent=running.length===1?eta(main):running.length>1?'حسب كل طلب':'—';
+      el('speed-value').textContent=running.length===1?speed(main):running.length>1?'حسب كل مندوب':'—';
+      el('invoice-value').textContent=amounts.length?money(amounts.reduce((a,b)=>a+b,0))+(amounts.length<running.length?' (المتاح)':''):'—';
+      el('page-sub').textContent=running.length?'لديك '+running.length+' من الطلبات الحالية. تابع كل طلب ومندوبه بشكل مستقل.':'لا يوجد طلب بانتظار التوصيل حالياً.';
+      const near=running.some(nearby);el('nearby-notice').className=near?'notice warn show':'notice';el('nearby-notice').textContent=running.length>1?'المندوب قريب من موقع أحد طلباتك الآن.':'المندوب قريب منك الآن.';
+      el('timeline').innerHTML='';renderActive(running);
+      el('history-box').hidden=!history.length;el('history-title').textContent='الطلبات السابقة ('+history.length+')';el('history-list').innerHTML=history.map((o,i)=>'<article class="order-card">'+orderFields(o,i,false)+'</article>').join('');
     }
     async function bind(){
       const token=new URLSearchParams(location.search).get('t')||'';
