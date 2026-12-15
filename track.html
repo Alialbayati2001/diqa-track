@@ -232,7 +232,7 @@
     const date = v => number(v) > 0 ? new Date(Number(v)).toLocaleString('ar-IQ',{timeZone:'Asia/Baghdad'}) : '—';
     const labels = {registered:'الطلب مسجل',nearby:'المندوب قريب',delivered:'تم التسليم',returned:'راجع',unknown:'الحالة غير معروفة'};
     const classes = {registered:'reg',nearby:'near',delivered:'done',returned:'ret',unknown:'reg'};
-    let data=null, connected=false, loaded=false, fatal='', renderKey='', ref=null;
+    let data=null, connected=false, loaded=false, fatal='', renderKey='', ref=null, revision=0;
     function active(o){return ['registered','nearby'].includes(o.status);}
     function live(o){return connected && number(o.liveUntil)>Date.now();}
     function nearby(o){return active(o)&&live(o)&&o.isNearby===true;}
@@ -251,45 +251,75 @@
     // Only use the customer's own authorized Firebase projection. Never read the private roots.
     const activeCards=new Map();
     function coords(v){const a=number(v?.lat),b=number(v?.lng);return a!==null&&b!==null&&Math.abs(a)<=90&&Math.abs(b)<=180&&(a!==0||b!==0)?[a,b]:null;}
-    function clearActiveCards(){for(const card of activeCards.values()){if(card.map)card.map.remove();card.node.remove();}activeCards.clear();}
+    function stopMotion(card){if(card.motionFrame!=null)cancelAnimationFrame(card.motionFrame);card.motionFrame=null;}
+    function destroyMap(card){stopMotion(card);if(card.map)card.map.remove();card.map=null;card.layer=null;card.driverMarker=null;card.clientMarker=null;card.stopLayer=null;card.stopSig=null;card.target=null;card.lastFixAt=0;card.hadCurrent=false;card.fitNext=true;card.fit=null;}
+    function clearActiveCards(){for(const card of activeCards.values()){destroyMap(card);card.node.remove();}activeCards.clear();}
+    function samePoint(a,b){return !!a&&!!b&&a[0]===b[0]&&a[1]===b[1];}
+    function finishMotion(card){stopMotion(card);if(card.driverMarker&&card.target)card.driverMarker.setLatLng(card.target);}
+    // Interpolate only between two received coordinates. No network calls and no predicted GPS fixes.
+    function moveDriver(card,pt,isLive){
+      const now=performance.now(),previous=card.target;
+      if(!card.driverMarker){card.driverMarker=L.marker(pt,{icon:markerIcon('driver')}).bindTooltip('المندوب',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);card.target=pt;card.lastFixAt=now;return;}
+      if(samePoint(previous,pt)){if(!isLive||document.hidden)finishMotion(card);return;}
+      stopMotion(card);
+      const start=card.driverMarker.getLatLng(),target=L.latLng(pt),elapsed=now-(card.lastFixAt||now);
+      card.target=pt;card.lastFixAt=now;
+      const distance=start.distanceTo(target);
+      if(!isLive||document.hidden||!card.hadCurrent||distance<1||distance>2000||elapsed>45000||window.matchMedia('(prefers-reduced-motion: reduce)').matches){card.driverMarker.setLatLng(target);return;}
+      const duration=Math.max(350,Math.min(8000,elapsed*.85));
+      let lastDraw=-Infinity;
+      function frame(t){
+        if(!card.map||!card.driverMarker){card.motionFrame=null;return;}
+        const f=Math.min(1,Math.max(0,(t-now)/duration));
+        if(f===1||t-lastDraw>=32){card.driverMarker.setLatLng([start.lat+(target.lat-start.lat)*f,start.lng+(target.lng-start.lng)*f]);lastDraw=t;}
+        if(f<1&&!document.hidden)card.motionFrame=requestAnimationFrame(frame);else{card.driverMarker.setLatLng(target);card.motionFrame=null;}
+      }
+      card.motionFrame=requestAnimationFrame(frame);
+    }
     function driverName(o){return o.driverName&&o.driverName!=='—'?o.driverName:'بانتظار تعيين المندوب';}
     function orderFields(o,i,isActive){const fields=[['المندوب',driverName(o)],['الوصول المتوقع',eta(o)],...(isActive?[['سرعة المندوب',speed(o)]]:[]),['مبلغ الطلب',money(o.invoiceAmount)],['تاريخ الطلب',o.workDate||'—'],['آخر تحديث',date(o.updatedAt)]];return '<div class="order-top"><div class="order-title">طلب '+escapeHtml(o.number||i+1)+'</div><div>'+badge(o)+'</div></div><div class="order-grid">'+fields.map(([k,v])=>'<div class="order-mini"><div class="k">'+escapeHtml(k)+'</div><div class="v">'+escapeHtml(v)+'</div></div>').join('')+'</div>';}
     function markerIcon(type){return L.divIcon({className:'map-marker '+type,html:'<span>'+ (type==='driver'?'🛵':'⌂')+'</span>',iconSize:[34,34],iconAnchor:[17,17]});}
     function updateMap(card,o){
-      const own=coords(o.destination),current=live(o)?coords(o.driverLocation):null;
-      const other=live(o)?Object.values(o.otherStops||{}).map(coords).filter(Boolean):[];
-      card.caption.textContent=!own?'إحداثيات محلّك غير متوفرة في بيانات التتبع المنشورة على Firebase. ستظهر الخريطة تلقائياً عند توفرها.':!current?(live(o)?'موقع محلّك ظاهر؛ بيانات المندوب حديثة لكن إحداثياته غير متوفرة في بيانات التتبع.':'موقع محلّك ظاهر؛ موقع المندوب غير متاح أو غير حديث.'):'موقع المندوب مباشر حسب آخر تحديث. الدوائر البرتقالية مواقع تقريبية لطلبات أخرى مع نفس المندوب، وليست ترتيب التوصيل.';
+      const own=coords(o.destination),current=coords(o.driverLocation),isLive=live(o)&&!!current;
+      const other=isLive?Object.values(o.otherStops||{}).map(coords).filter(Boolean):[];
+      const driverIdentity=String(o.driverId||o.driverName||'');
+      const reassigned=card.driverIdentity!==undefined&&card.driverIdentity!==driverIdentity;
+      card.driverIdentity=driverIdentity;
+      card.caption.textContent=(!own?'إحداثيات محلّك غير متوفرة في بيانات التتبع المنشورة. ':'')+(current?(isLive?'موقع المندوب حسب آخر تحديث. الدوائر البرتقالية مواقع تقريبية لطلبات أخرى مع نفس المندوب، وليست ترتيب التوصيل.':'موقع المندوب المعروض آخر موقع معروف، وليس موقعاً حياً. بانتظار تحديث الموقع.'):'موقع المندوب غير متاح حالياً؛ سيظهر تلقائياً عند توفره.');
       card.node.querySelector('.map-legend').style.display=own||current?'flex':'none';
       if(!window.L){card.caption.textContent='تعذر تحميل مكتبة الخريطة. حاول تحديث الصفحة.';card.mapNode.hidden=true;card.button.hidden=true;card.node.querySelector('.map-legend').style.display='none';return;}
-      if(!own&&!current){card.mapNode.hidden=true;card.button.hidden=true;if(card.map){card.map.remove();card.map=null;card.layer=null;}card.mapSig='';card.hadCurrent=false;return;}
+      if(!own&&!current){card.mapNode.hidden=true;card.button.hidden=true;if(card.map)destroyMap(card);return;}
       card.mapNode.hidden=false;card.button.hidden=false;
-      if(!card.map){card.map=L.map(card.mapNode,{scrollWheelZoom:false,attributionControl:true});L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,referrerPolicy:'origin',updateWhenIdle:true,keepBuffer:2,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(card.map);card.layer=L.layerGroup().addTo(card.map);card.map.setView(own||current,14);card.fitNext=true;}
-      if(current&&!card.hadCurrent)card.fitNext=true;card.hadCurrent=!!current;const sig=JSON.stringify([own,current,other]);if(card.mapSig===sig&&!card.fitNext)return;card.mapSig=sig;card.layer.clearLayers();
-      const bounds=[];
-      if(own){L.marker(own,{icon:markerIcon('client')}).bindTooltip('محلّك',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);bounds.push(own);}
-      if(current){L.marker(current,{icon:markerIcon('driver')}).bindTooltip('المندوب',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);bounds.push(current);}
-      for(const pt of other){L.circle(pt,{radius:150,color:'#f59e0b',fillColor:'#f59e0b',fillOpacity:.28,weight:2,interactive:false}).addTo(card.layer);bounds.push(pt);}
-      card.fit=()=>{card.map.invalidateSize({pan:false});if(bounds.length>1)card.map.fitBounds(bounds,{padding:[30,30],maxZoom:15});else if(bounds.length===1)card.map.setView(bounds[0],15);};
-      if(card.fitNext){card.fitNext=false;requestAnimationFrame(()=>{if(card.map&&card.node.isConnected)card.fit();});}
+      if(!card.map){card.map=L.map(card.mapNode,{scrollWheelZoom:false,attributionControl:true});L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,referrerPolicy:'origin',updateWhenIdle:true,updateWhenZooming:false,keepBuffer:2,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(card.map);card.layer=L.layerGroup().addTo(card.map);card.stopLayer=L.layerGroup().addTo(card.layer);card.map.setView(own||current,14);card.fitNext=true;}
+      if(own){if(!card.clientMarker){card.clientMarker=L.marker(own,{icon:markerIcon('client')}).bindTooltip('محلّك',{permanent:true,direction:'top',offset:[0,-18]}).addTo(card.layer);card.fitNext=true;}else if(!samePoint(card.ownPoint,own))card.clientMarker.setLatLng(own);}else if(card.clientMarker){card.layer.removeLayer(card.clientMarker);card.clientMarker=null;}
+      card.ownPoint=own;
+      if(reassigned||!current){stopMotion(card);if(card.driverMarker)card.layer.removeLayer(card.driverMarker);card.driverMarker=null;card.target=null;card.lastFixAt=0;card.hadCurrent=false;}
+      if(current){if(!card.driverMarker)card.fitNext=true;moveDriver(card,current,isLive);if(card.markerLive!==isLive||card.markerLive===undefined||reassigned){card.driverMarker.setOpacity(isLive?1:.55);card.driverMarker.setTooltipContent(isLive?'المندوب':'آخر موقع للمندوب');}else if(!isLive){card.driverMarker.setOpacity(.55);card.driverMarker.setTooltipContent('آخر موقع للمندوب');}}
+      card.markerLive=isLive;card.hadCurrent=isLive;
+      const stopSig=JSON.stringify(other);
+      if(card.stopSig!==stopSig){card.stopLayer.clearLayers();for(const pt of other)L.circle(pt,{radius:150,color:'#f59e0b',fillColor:'#f59e0b',fillOpacity:.28,weight:2,interactive:false}).addTo(card.stopLayer);card.stopSig=stopSig;}
+      const bounds=[own,current,...other].filter(Boolean);
+      card.fit=()=>{if(!card.map)return;card.map.invalidateSize({pan:false});if(bounds.length>1)card.map.fitBounds(bounds,{padding:[30,30],maxZoom:15,animate:false});else if(bounds.length===1)card.map.setView(bounds[0],15,{animate:false});};
+      if(card.fitNext){card.fitNext=false;requestAnimationFrame(()=>{if(card.map&&card.node.isConnected&&card.fit)card.fit();});}
     }
     function renderActive(running){
       const root=el('orders-list'),keep=new Set();root.querySelectorAll('.empty-active').forEach(n=>n.remove());
-      running.forEach((o,i)=>{const key=String(o.key||o.number||i)+'#'+(o.key?'':i);keep.add(key);let card=activeCards.get(key);
+      running.forEach((o,i)=>{const key=o._trackingKey;keep.add(key);let card=activeCards.get(key);
         if(!card){const node=document.createElement('article');node.className='order-card active-order';node.innerHTML='<div class="order-content"></div><div class="map-shell"><div class="order-map" aria-label="خريطة توصيل الطلب"></div><div class="map-legend"><span><i class="legend-dot" style="background:#2563eb"></i>المندوب</span><span><i class="legend-dot" style="background:#16a34a"></i>محلّك</span><span><i class="legend-dot" style="background:#f59e0b"></i>طلبات أخرى (تقريبية)</span></div><div class="map-caption"></div><button type="button" class="map-recenter">إعادة توسيط الخريطة</button></div><div class="timeline"></div>';card={node,map:null,layer:null,fitNext:true,mapSig:'',mapNode:node.querySelector('.order-map'),caption:node.querySelector('.map-caption'),button:node.querySelector('button')};card.button.addEventListener('click',()=>{if(card.fit&&card.map)card.fit();});activeCards.set(key,card);}
         // Reorder only when necessary; do not rebuild the map when Firebase updates.
         if(root.children[i]!==card.node)root.insertBefore(card.node,root.children[i]||null);
-        card.node.querySelector('.order-content').innerHTML=orderFields(o,i,true);card.node.querySelector('.timeline').innerHTML=steps(o);updateMap(card,o);
+        const content=orderFields(o,i,true),timeline=steps(o);if(card.contentHTML!==content){card.node.querySelector('.order-content').innerHTML=content;card.contentHTML=content;}if(card.timelineHTML!==timeline){card.node.querySelector('.timeline').innerHTML=timeline;card.timelineHTML=timeline;}updateMap(card,o);
       });
-      for(const [key,card] of activeCards){if(!keep.has(key)){if(card.map)card.map.remove();card.node.remove();activeCards.delete(key);}}
+      for(const [key,card] of activeCards){if(!keep.has(key)){destroyMap(card);card.node.remove();activeCards.delete(key);}}
       if(!running.length)root.innerHTML='<div class="muted center empty-active">لا توجد طلبات قيد التوصيل حالياً.</div>';
     }
     function render(force=false){
       if(fatal){reset('تعذر فتح رابط التتبع',fatal);return;}
       if(!loaded){reset('جاري تحميل حالة الطلب…',connected?'':'بانتظار الاتصال بقاعدة البيانات');return;}
       if(!data){reset('الرابط غير مفعّل','لم تُنشر بيانات هذا الزبون بعد أو أن الرابط غير صالح. تواصل مع شركة الدقة.');return;}
-      const orders=Object.values(data.orders||{}).filter(o=>o&&typeof o==='object');
+      const orders=Object.entries(data.orders||{}).filter(([,o])=>o&&typeof o==='object').map(([id,o])=>({...o,_trackingKey:id}));
       orders.sort((a,b)=>Number(active(b))-Number(active(a))||Number(nearby(b))-Number(nearby(a))||((live(a)?number(a.etaMinutes):null)??Infinity)-((live(b)?number(b.etaMinutes):null)??Infinity)||Number(b.updatedAt||0)-Number(a.updatedAt||0));
-      const sig=JSON.stringify([data,connected,orders.map(o=>live(o))]);if(!force&&renderKey===sig)return;renderKey=sig;
+      const sig=JSON.stringify([revision,connected,orders.map(o=>live(o))]);if(!force&&renderKey===sig)return;renderKey=sig;
       notice(connected?'':'الاتصال منقطع — المعروض آخر حالة محفوظة، وليس تحديثاً حياً.');el('client-value').textContent=data.clientName||'زبون';
       el('last-updated').textContent=data.publishedAt?'آخر تحديث للبيانات: '+date(data.publishedAt):'';
       const running=orders.filter(active),history=orders.filter(o=>!active(o)),main=running[0],amounts=running.map(o=>number(o.invoiceAmount)).filter(n=>n!==null);
@@ -302,15 +332,21 @@
       el('page-sub').textContent=running.length?'لديك '+running.length+' من الطلبات الحالية. تابع كل طلب ومندوبه بشكل مستقل.':'لا يوجد طلب بانتظار التوصيل حالياً.';
       const near=running.some(nearby);el('nearby-notice').className=near?'notice warn show':'notice';el('nearby-notice').textContent=running.length>1?'المندوب قريب من موقع أحد طلباتك الآن.':'المندوب قريب منك الآن.';
       el('timeline').innerHTML='';renderActive(running);
-      el('history-box').hidden=!history.length;el('history-title').textContent='الطلبات السابقة ('+history.length+')';el('history-list').innerHTML=history.map((o,i)=>'<article class="order-card">'+orderFields(o,i,false)+'</article>').join('');
+      el('history-box').hidden=!history.length;el('history-title').textContent='الطلبات السابقة ('+history.length+')';const historyHTML=history.map((o,i)=>'<article class="order-card">'+orderFields(o,i,false)+'</article>').join('');if(el('history-list').innerHTML!==historyHTML)el('history-list').innerHTML=historyHTML;
     }
     async function bind(){
       const token=new URLSearchParams(location.search).get('t')||'';
       if(!/^trk_[a-f0-9]{48}$/.test(token)){fatal='هذا الرابط قديم أو غير مكتمل. اطلب رابط تتبع جديداً من شركة الدقة.';render();return;}
       try{const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token));const key=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');ref=db.ref('customerTrackingV1/'+key);
         db.ref('.info/connected').on('value',s=>{connected=s.val()===true;render(true);});
-        ref.on('value',s=>{data=s.val();loaded=true;fatal='';render(true);},e=>{fatal=e.code==='PERMISSION_DENIED'?'الرابط غير مفعّل أو لا تملك الصفحة صلاحية القراءة.':'حدث خطأ في الاتصال بقاعدة البيانات.';render(true);});
-        setInterval(()=>render(),3000);
+        ref.on('value',s=>{data=s.val();revision++;loaded=true;fatal='';render();},e=>{fatal=e.code==='PERMISSION_DENIED'?'الرابط غير مفعّل أو لا تملك الصفحة صلاحية القراءة.':'حدث خطأ في الاتصال بقاعدة البيانات.';render(true);});
+        // The SDK keeps a single realtime subscription and reconnects automatically.
+        // Local freshness timer only: does not read Firebase or request map tiles.
+        setInterval(()=>{if(!document.hidden)render();},3000);
+        function resume(){if(document.hidden)return;if(!connected&&navigator.onLine!==false)db.goOnline();render();for(const card of activeCards.values()){if(card.map)card.map.invalidateSize({pan:false,debounceMoveend:true});}}
+        document.addEventListener('visibilitychange',()=>{if(document.hidden){for(const card of activeCards.values())finishMotion(card);}else resume();});
+        window.addEventListener('pageshow',resume);
+        window.addEventListener('online',resume);
       }catch(e){fatal='تعذر فتح رابط التتبع. استخدم الرابط الآمن HTTPS.';render();}
     }
     bind();
