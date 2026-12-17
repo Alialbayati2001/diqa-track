@@ -339,11 +339,36 @@
       if(!/^trk_[a-f0-9]{48}$/.test(token)){fatal='هذا الرابط قديم أو غير مكتمل. اطلب رابط تتبع جديداً من شركة الدقة.';render();return;}
       try{const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token));const key=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');ref=db.ref('customerTrackingV1/'+key);
         db.ref('.info/connected').on('value',s=>{connected=s.val()===true;render(true);});
-        ref.on('value',s=>{data=s.val();revision++;loaded=true;fatal='';render();},e=>{fatal=e.code==='PERMISSION_DENIED'?'الرابط غير مفعّل أو لا تملك الصفحة صلاحية القراءة.':'حدث خطأ في الاتصال بقاعدة البيانات.';render(true);});
+        let lastStreamAt=Date.now(), lastProbeAt=0, probing=false;
+        function accept(next,fromStream){
+          if(fromStream)lastStreamAt=Date.now();
+          // A delayed fallback or cached listener must not roll back a newer published state.
+          if(next&&data&&number(next.publishedAt)!==null&&number(data.publishedAt)!==null&&Number(next.publishedAt)<Number(data.publishedAt))return;
+          if(loaded&&JSON.stringify(next)===JSON.stringify(data))return;
+          data=next;revision++;loaded=true;fatal='';render();
+        }
+        ref.on('value',s=>accept(s.val(),true),e=>{fatal=e.code==='PERMISSION_DENIED'?'الرابط غير مفعّل أو لا تملك الصفحة صلاحية القراءة.':'حدث خطأ في الاتصال بقاعدة البيانات.';render(true);});
+        // Fallback ONLY after a quiet realtime stream; read only this customer's authorized node.
+        // The normal path stays push-only. At most one fallback per 90 seconds, never in a hidden tab.
+        async function probeIfStalled(){
+          const now=Date.now();
+          if(document.hidden||navigator.onLine===false||fatal||probing||!loaded||!data||now-lastStreamAt<45000||now-lastProbeAt<90000)return;
+          if(!Object.values(data.orders||{}).some(o=>o&&active(o)&&o.driverName))return;
+          probing=true;lastProbeAt=now;
+          const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),8000);
+          const before=revision;
+          try{
+            const response=await fetch(firebaseConfig.databaseURL+'/customerTrackingV1/'+key+'.json',{cache:'no-store',signal:controller.signal});
+            if(!response.ok)return;
+            const next=await response.json();
+            if(before===revision || (next&&number(next.publishedAt)>number(data?.publishedAt)))accept(next,false);
+          }catch(_){/* SDK remains responsible for reconnecting; retry only after cooldown. */}
+          finally{clearTimeout(timeout);probing=false;}
+        }
         // The SDK keeps a single realtime subscription and reconnects automatically.
         // Local freshness timer only: does not read Firebase or request map tiles.
-        setInterval(()=>{if(!document.hidden)render();},3000);
-        function resume(){if(document.hidden)return;if(!connected&&navigator.onLine!==false)db.goOnline();render();for(const card of activeCards.values()){if(card.map)card.map.invalidateSize({pan:false,debounceMoveend:true});}}
+        setInterval(()=>{if(!document.hidden){render();probeIfStalled();}},3000);
+        function resume(){if(document.hidden)return;if(!connected&&navigator.onLine!==false)db.goOnline();render();probeIfStalled();for(const card of activeCards.values()){if(card.map)card.map.invalidateSize({pan:false,debounceMoveend:true});}}
         document.addEventListener('visibilitychange',()=>{if(document.hidden){for(const card of activeCards.values())finishMotion(card);}else resume();});
         window.addEventListener('pageshow',resume);
         window.addEventListener('online',resume);
